@@ -1,42 +1,31 @@
-// Marigold Hollow — a cozy farming game (Node 22, standard library only).
-// The game is this directory's game/ folder: plain static files a desktop
-// browser loads offline (game/index.html and its ES modules, no library
-// and no network request). This program hands it in: it copies game/ and
-// screenshots/ from beside this file to /output and writes
-// /output/dossier.json, the summary the judge reads, with the vendored
-// make.fun library.
+// Marigold Hollow — the hand-in program.
 //
-// Serve it locally with `node serve.ts`, then open http://localhost:8080.
-// Outside the grader's container, MAKEFUN_OUTPUT_DIR stands in for /output:
+// When the grader runs this file it hands the game in: the whole game/
+// folder and the screenshots/ folder are copied into the output
+// directory, and a dossier.json is written there describing the entry
+// for the judge. Run locally it writes wherever MAKEFUN_OUTPUT_DIR
+// points instead of /output:
+//
 //   mkdir -p out && MAKEFUN_OUTPUT_DIR=out node main.ts
+//
+// Node 22, standard library only. Nothing here is imported from
+// outside this repository.
 
-import { cpSync, existsSync, lstatSync, mkdirSync, readdirSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, readdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import {
-  buildDossier,
-  DOSSIER_MAX_IMAGES,
-  DossierError,
-  GAME_PATH_MAX_BYTES,
-  INDEX_HTML_MAX_BYTES,
-  type DossierCaps,
-} from './vendor/makefun-game.ts';
+import { buildDossier, DossierError } from './vendor/makefun-game.ts';
 
-const here = fileURLToPath(new URL('.', import.meta.url));
-const out = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
+// The folder this file lives in is the repository root.
+const repoDir = fileURLToPath(new URL('.', import.meta.url));
 
-mkdirSync(out, { recursive: true });
-cpSync(join(here, 'game'), join(out, 'game'), { recursive: true });
-mkdirSync(join(out, 'screenshots'), { recursive: true });
-if (existsSync(join(here, 'screenshots'))) {
-  cpSync(join(here, 'screenshots'), join(out, 'screenshots'), { recursive: true });
-}
+// The grader gives us /output; a local run uses MAKEFUN_OUTPUT_DIR.
+const handInDir = process.env.MAKEFUN_OUTPUT_DIR || '/output';
 
-// The scorer's own caps: only text_max_bytes shapes the bytes; the rest
-// refuse an entry the scorer would refuse (more than 4 screenshots or
-// one over 256 KiB; more than 993 files in game/ or 48 MiB of game files
-// in all, or a path under game/ over 1000 bytes).
-const caps: DossierCaps = {
+// The scorer's caps, from the competition's gate: the text cap shapes
+// the dossier's bytes; the rest only refuse an entry the scorer would
+// refuse, so this program fails in the same places the scorer would.
+const dossierCaps = {
   text_max_bytes: 163840,
   screenshots: { max: 4, max_bytes: 262144 },
   game_max_files: 993,
@@ -44,70 +33,48 @@ const caps: DossierCaps = {
   game_path_max_bytes: 1000,
 };
 
-try {
-  writeFileSync(join(out, 'dossier.json'), buildDossier(out, caps));
-  console.log(`dossier written to ${join(out, 'dossier.json')}`);
-} catch (err) {
-  if (!(err instanceof DossierError)) throw err;
-  console.error(`dossier refused: ${err.message}`);
-  for (const line of listRefusals(out, caps)) console.error(line);
-  process.exitCode = 1;
+/** Copy a directory tree of plain files, making folders as needed. */
+function copyTree(fromDir: string, toDir: string): void {
+  mkdirSync(toDir, { recursive: true });
+  for (const entry of readdirSync(fromDir, { withFileTypes: true })) {
+    const source = join(fromDir, entry.name);
+    const target = join(toDir, entry.name);
+    if (entry.isDirectory()) {
+      copyTree(source, target);
+    } else if (entry.isFile()) {
+      copyFileSync(source, target);
+    }
+    // Anything that is neither a file nor a folder (a link, a socket)
+    // is left behind: the hand-in holds plain files only.
+  }
 }
 
-/**
- * Every cap the output directory breaks, one line each: buildDossier
- * stops at its first refusal, so this lists the rest too. Reads only
- * directory listings and file sizes.
- */
-function listRefusals(dir: string, caps: DossierCaps): string[] {
-  const found: string[] = [];
-  const gameDir = join(dir, 'game');
-  const shotsDir = join(dir, 'screenshots');
-  let entries = 0;
-  let bytes = 0;
-  const walk = (path: string, rel: string) => {
-    let listing;
-    try {
-      listing = readdirSync(path, { withFileTypes: true });
-    } catch {
-      found.push(`dossier: ${rel} cannot be read`);
-      return;
-    }
-    for (const entry of listing) {
-      const childRel = rel === '' ? entry.name : `${rel}/${entry.name}`;
-      entries += 1;
-      if (Buffer.byteLength(childRel) > GAME_PATH_MAX_BYTES) {
-        found.push(`dossier cap: game/${childRel} path is over ${GAME_PATH_MAX_BYTES} bytes`);
-      }
-      const child = join(path, entry.name);
-      if (entry.isDirectory()) walk(child, childRel);
-      else if (entry.isFile()) bytes += lstatSync(child).size;
-      else found.push(`dossier: game/${childRel} is not a plain file`);
-    }
-  };
-  if (!existsSync(gameDir)) found.push('dossier: game/ is missing');
-  else walk(gameDir, '');
-  if (entries > caps.game_max_files!) {
-    found.push(`dossier cap: game/ has ${entries} entries (max ${caps.game_max_files})`);
+/** How many plain files a tree holds, folders not counted. */
+function countFiles(dir: string): number {
+  let total = 0;
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    if (entry.isDirectory()) total += countFiles(join(dir, entry.name));
+    else if (entry.isFile()) total += 1;
   }
-  if (bytes > caps.game_max_bytes!) {
-    found.push(`dossier cap: game/ is ${bytes} bytes (max ${caps.game_max_bytes})`);
+  return total;
+}
+
+mkdirSync(handInDir, { recursive: true });
+copyTree(join(repoDir, 'game'), join(handInDir, 'game'));
+mkdirSync(join(handInDir, 'screenshots'), { recursive: true });
+if (existsSync(join(repoDir, 'screenshots'))) {
+  copyTree(join(repoDir, 'screenshots'), join(handInDir, 'screenshots'));
+}
+
+try {
+  const dossier = buildDossier(handInDir, dossierCaps);
+  const dossierPath = join(handInDir, 'dossier.json');
+  writeFileSync(dossierPath, dossier);
+  console.log(`dossier.json written (${dossier.length} bytes, ${countFiles(join(handInDir, 'game'))} game files)`);
+} catch (error) {
+  if (error instanceof DossierError) {
+    console.error(`hand-in refused: ${error.message}`);
+    process.exit(1);
   }
-  const indexHtml = join(gameDir, 'index.html');
-  if (existsSync(indexHtml) && lstatSync(indexHtml).size > INDEX_HTML_MAX_BYTES) {
-    found.push(`dossier cap: game/index.html is over ${INDEX_HTML_MAX_BYTES} bytes`);
-  }
-  if (existsSync(shotsDir)) {
-    const shots = readdirSync(shotsDir).filter((name) => !name.startsWith('.'));
-    if (shots.length > DOSSIER_MAX_IMAGES) {
-      found.push(`dossier cap: screenshots/ has ${shots.length} images (max ${DOSSIER_MAX_IMAGES})`);
-    }
-    for (const name of shots) {
-      const size = lstatSync(join(shotsDir, name)).size;
-      if (size > caps.screenshots!.max_bytes) {
-        found.push(`dossier cap: screenshots/${name} is ${size} bytes (max ${caps.screenshots!.max_bytes})`);
-      }
-    }
-  }
-  return found;
+  throw error;
 }

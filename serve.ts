@@ -1,20 +1,26 @@
-// Marigold Hollow — local static server for play-testing.
-// Serves this directory's game/ folder on http://localhost:<port>
-// (default 8080). Nothing else: no build step, no network requests.
-// Usage: node serve.ts [--port 8080]
+// Marigold Hollow — a tiny static server for local playtesting.
+//
+// Serves the files of game/ on localhost so the game can be opened in
+// a desktop browser with no build step and no network:
+//
+//   node serve.ts          (then open http://localhost:8123)
+//
+// Node standard library only. It serves files, nothing else: it never
+// imports or runs the game's code.
 
-import { createReadStream, statSync } from 'node:fs';
 import { createServer } from 'node:http';
+import type { IncomingMessage, ServerResponse } from 'node:http';
+import { readFile } from 'node:fs/promises';
 import { extname, join, normalize, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-const root = resolve(fileURLToPath(new URL('./game', import.meta.url)));
-const args = process.argv.slice(2);
-const portIndex = args.indexOf('--port');
-const requested = portIndex === -1 ? 8080 : Number(args[portIndex + 1]);
-const port = Number.isInteger(requested) && requested > 0 && requested < 65536 ? requested : 8080;
+// The folder served: game/ beside this file.
+const gameDir = join(fileURLToPath(new URL('.', import.meta.url)), 'game');
+const port = Number(process.env.PORT) || 8123;
 
-const MIME: Record<string, string> = {
+// Content types for the extensions the game uses; anything else is
+// served as a generic download so no file is ever sniffed as a script.
+const contentTypes: Record<string, string> = {
   '.html': 'text/html; charset=utf-8',
   '.js': 'text/javascript; charset=utf-8',
   '.mjs': 'text/javascript; charset=utf-8',
@@ -24,46 +30,44 @@ const MIME: Record<string, string> = {
   '.jpg': 'image/jpeg',
   '.jpeg': 'image/jpeg',
   '.gif': 'image/gif',
-  '.webp': 'image/webp',
   '.svg': 'image/svg+xml',
-  '.ico': 'image/x-icon',
-  '.woff2': 'font/woff2',
   '.wav': 'audio/wav',
   '.mp3': 'audio/mpeg',
   '.ogg': 'audio/ogg',
-  '.txt': 'text/plain; charset=utf-8',
 };
 
-createServer((request, response) => {
-  const url = new URL(request.url ?? '/', 'http://localhost');
-  let pathname: string;
+/** The file a request path names under game/, or null when it escapes. */
+function fileFor(requestPath: string): string | null {
+  let clean: string;
   try {
-    pathname = decodeURIComponent(url.pathname);
+    clean = decodeURIComponent(requestPath.split('?')[0] ?? '/');
   } catch {
-    response.writeHead(400).end('bad request');
+    return null;
+  }
+  const rel = clean === '/' ? 'index.html' : clean.replace(/^\/+/, '');
+  const resolved = resolve(join(gameDir, normalize(rel)));
+  if (resolved !== gameDir && !resolved.startsWith(gameDir + sep)) return null;
+  return resolved;
+}
+
+const server = createServer(async (request: IncomingMessage, response: ServerResponse) => {
+  const path = fileFor(request.url ?? '/');
+  if (path === null) {
+    response.writeHead(403, { 'content-type': 'text/plain; charset=utf-8' });
+    response.end('forbidden\n');
     return;
   }
-  if (pathname.endsWith('/')) pathname += 'index.html';
-  const file = resolve(join(root, normalize(pathname)));
-  if (file !== root && !file.startsWith(root + sep)) {
-    response.writeHead(403).end('forbidden');
-    return;
-  }
-  let size: number;
   try {
-    const stats = statSync(file);
-    if (!stats.isFile()) throw new Error('not a file');
-    size = stats.size;
+    const bytes = await readFile(path);
+    const type = contentTypes[extname(path).toLowerCase()] ?? 'application/octet-stream';
+    response.writeHead(200, { 'content-type': type, 'content-length': bytes.length });
+    response.end(bytes);
   } catch {
-    response.writeHead(404).end('not found');
-    return;
+    response.writeHead(404, { 'content-type': 'text/plain; charset=utf-8' });
+    response.end('not found\n');
   }
-  response.writeHead(200, {
-    'content-type': MIME[extname(file).toLowerCase()] ?? 'application/octet-stream',
-    'content-length': size,
-    'cache-control': 'no-store',
-  });
-  createReadStream(file).pipe(response);
-}).listen(port, '127.0.0.1', () => {
-  console.log(`game/ is on http://localhost:${port}`);
+});
+
+server.listen(port, '127.0.0.1', () => {
+  console.log(`Marigold Hollow at http://localhost:${port}/`);
 });
